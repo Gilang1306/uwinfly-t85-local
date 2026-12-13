@@ -35,6 +35,16 @@ class MainActivity : Activity() {
     private var gatt: BluetoothGatt? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isScanning = false
+    private var isConnecting = false
+    private val connectTimeout = Runnable {
+        if (isConnecting) {
+            isConnecting = false
+            append("Connection timed out after 15 seconds. Check that the vehicle is awake and not already connected to another phone.")
+            runCatching { gatt?.disconnect() }
+            runCatching { gatt?.close() }
+            gatt = null
+        }
+    }
     private val scanTimeout = Runnable { stopScan("12-second timeout") }
     private val seen = linkedMapOf<String, BluetoothDevice>()
 
@@ -72,9 +82,26 @@ class MainActivity : Activity() {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             runOnUiThread {
-                append("GATT connection status=$status state=$newState")
+                val stateLabel = when (newState) {
+                    BluetoothProfile.STATE_CONNECTED -> "CONNECTED"
+                    BluetoothProfile.STATE_CONNECTING -> "CONNECTING"
+                    BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED"
+                    BluetoothProfile.STATE_DISCONNECTING -> "DISCONNECTING"
+                    else -> "UNKNOWN($newState)"
+                }
+                val statusLabel = when (status) {
+                    BluetoothGatt.GATT_SUCCESS -> "SUCCESS"
+                    8 -> "CONNECTION_TIMEOUT"
+                    19 -> "REMOTE_DEVICE_TERMINATED"
+                    22 -> "LOCAL_HOST_TERMINATED"
+                    133 -> "GATT_ERROR"
+                    else -> "STATUS_$status"
+                }
+                append("GATT connection: $statusLabel ($status), state=$stateLabel")
                 if (status == BluetoothGatt.GATT_SUCCESS &&
                     newState == BluetoothProfile.STATE_CONNECTED) {
+                    isConnecting = false
+                    mainHandler.removeCallbacks(connectTimeout)
                     append("Connected. Discovering services...")
                     try {
                         g.discoverServices()
@@ -82,7 +109,13 @@ class MainActivity : Activity() {
                         append("Missing Bluetooth permission: ${security.message}")
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    isConnecting = false
+                    mainHandler.removeCallbacks(connectTimeout)
                     append("Disconnected.")
+                } else if (status != BluetoothGatt.GATT_SUCCESS) {
+                    isConnecting = false
+                    mainHandler.removeCallbacks(connectTimeout)
+                    append("GATT connection failed. You can retry after checking the vehicle Bluetooth state.")
                 }
             }
         }
@@ -245,18 +278,43 @@ class MainActivity : Activity() {
             return
         }
         val address = addressInput.text.toString().trim()
-        if (address.isBlank()) {
-            append("Enter or scan your own vehicle's BLE address first.")
+        if (!address.matches(Regex("(?i)^([0-9a-f]{2}:){5}[0-9a-f]{2}$"))) {
+            append("Invalid Bluetooth address. Scan and select the vehicle again.")
+            return
+        }
+        val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null || !adapter.isEnabled) {
+            append("Bluetooth is unavailable or turned off.")
+            return
+        }
+        if (isConnecting) {
+            append("A GATT connection attempt is already in progress.")
             return
         }
         try {
+            stopScan("connecting")
+            mainHandler.removeCallbacks(connectTimeout)
+            gatt?.disconnect()
             gatt?.close()
-            val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            gatt = null
             val device = adapter.getRemoteDevice(address)
-            append("Connecting to ${device.name ?: "(unnamed)"} at $address")
-            gatt = device.connectGatt(this, false, gattCallback)
+            append("Starting BLE GATT connection to ${device.name ?: "(unnamed)"}...")
+            isConnecting = true
+            gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt == null) {
+                isConnecting = false
+                append("Android could not create a GATT connection.")
+                return
+            }
+            mainHandler.postDelayed(connectTimeout, 15_000)
+        } catch (security: SecurityException) {
+            isConnecting = false
+            mainHandler.removeCallbacks(connectTimeout)
+            append("Bluetooth permission missing: ${security.message}")
         } catch (error: Exception) {
-            append("Connection error: ${error.message}")
+            isConnecting = false
+            mainHandler.removeCallbacks(connectTimeout)
+            append("Connection error: ${error.javaClass.simpleName}: ${error.message}")
         }
     }
 
@@ -267,6 +325,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         stopScan("activity closed")
         mainHandler.removeCallbacksAndMessages(null)
+        isConnecting = false
+        gatt?.disconnect()
         gatt?.close()
         gatt = null
         super.onDestroy()
