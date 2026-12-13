@@ -116,7 +116,7 @@ class MainActivity : Activity() {
         }
         addressInput = EditText(this).apply {
             hint = "BLE device MAC address"
-            singleLine = true
+            setSingleLine(true)
         }
         val scanButton = Button(this).apply {
             text = "Scan BLE devices (12 seconds)"
@@ -141,9 +141,9 @@ class MainActivity : Activity() {
         root.addView(stopButton)
         root.addView(connectButton)
         val scroll = ScrollView(this).apply {
-            addView(output, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(output)
         }
-        root.addView(scroll, LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
