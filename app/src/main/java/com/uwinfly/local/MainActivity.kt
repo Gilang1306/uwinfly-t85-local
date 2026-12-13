@@ -2,12 +2,11 @@ package com.uwinfly.local
 
 import android.Manifest
 import android.app.Activity
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
@@ -16,21 +15,20 @@ import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.util.UUID
 
 /**
- * Initial read-only BLE discovery screen.
- *
- * This app intentionally does not write application data to any vehicle
- * characteristic. It only scans, connects, discovers GATT metadata, and
- * displays notifications/properties for protocol research.
+ * Read-only BLE discovery utility.
+ * Scans, connects, discovers GATT metadata, and logs notifications.
+ * It deliberately exposes no characteristic-write operation.
  */
 class MainActivity : Activity() {
     private val requestCode = 4101
     private lateinit var output: TextView
+    private lateinit var addressInput: EditText
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
     private val seen = linkedMapOf<String, BluetoothDevice>()
@@ -40,14 +38,68 @@ class MainActivity : Activity() {
             val device = result.device
             val address = runCatching { device.address }.getOrDefault("unknown")
             seen[address] = device
+            val name = runCatching { device.name }.getOrNull()
+                ?: result.scanRecord?.deviceName ?: "(unnamed)"
             runOnUiThread {
-                append("FOUND: ${runCatching { device.name }.getOrNull() ?: result.scanRecord?.deviceName ?: "(unnamed)"}  $address  RSSI=${result.rssi}")
-                append("Tap Connect using the device address shown above only after confirming it is your vehicle.")
+                append("FOUND: $name | $address | RSSI=${result.rssi}")
+                addressInput.setText(address)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
             runOnUiThread { append("Scan failed: $errorCode") }
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            runOnUiThread {
+                append("GATT connection status=$status state=$newState")
+                if (status == BluetoothGatt.GATT_SUCCESS &&
+                    newState == BluetoothProfile.STATE_CONNECTED) {
+                    append("Connected. Discovering services...")
+                    try {
+                        g.discoverServices()
+                    } catch (security: SecurityException) {
+                        append("Missing Bluetooth permission: ${security.message}")
+                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    append("Disconnected.")
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            runOnUiThread {
+                append("Service discovery status=$status")
+                if (status != BluetoothGatt.GATT_SUCCESS) return@runOnUiThread
+                g.services.forEach { service ->
+                    append("SERVICE ${service.uuid}")
+                    service.characteristics.forEach { characteristic ->
+                        val p = characteristic.properties
+                        val flags = buildList {
+                            if (p and 0x02 != 0) add("READ")
+                            if (p and 0x04 != 0) add("WRITE_NO_RESPONSE")
+                            if (p and 0x08 != 0) add("WRITE")
+                            if (p and 0x10 != 0) add("NOTIFY")
+                            if (p and 0x20 != 0) add("INDICATE")
+                        }.joinToString(", ")
+                        append("  CHAR ${characteristic.uuid} [$flags]")
+                        characteristic.descriptors.forEach { descriptor ->
+                            append("    DESC ${descriptor.uuid}")
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: android.bluetooth.BluetoothGattCharacteristic
+        ) {
+            val bytes = characteristic.value ?: byteArrayOf()
+            val hex = bytes.joinToString(" ") { "%02X".format(it) }
+            runOnUiThread { append("NOTIFY ${characteristic.uuid}: $hex") }
         }
     }
 
@@ -62,22 +114,32 @@ class MainActivity : Activity() {
             text = "Uwinfly T85 Local — BLE Inspector"
             textSize = 20f
         }
+        addressInput = EditText(this).apply {
+            hint = "BLE device MAC address"
+            singleLine = true
+        }
         val scanButton = Button(this).apply {
-            text = "Scan BLE devices"
+            text = "Scan BLE devices (12 seconds)"
             setOnClickListener { startScan() }
         }
         val stopButton = Button(this).apply {
             text = "Stop scan"
             setOnClickListener { stopScan() }
         }
+        val connectButton = Button(this).apply {
+            text = "Connect and inspect GATT (read-only)"
+            setOnClickListener { connectToAddress() }
+        }
         output = TextView(this).apply {
             textSize = 13f
-            text = "Read-only discovery build. No vehicle commands are sent.\n"
+            text = "Read-only research build. No characteristic writes or vehicle commands are sent.\n"
             setTextIsSelectable(true)
         }
         root.addView(title)
+        root.addView(addressInput)
         root.addView(scanButton)
         root.addView(stopButton)
+        root.addView(connectButton)
         val scroll = ScrollView(this).apply {
             addView(output, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
@@ -129,13 +191,29 @@ class MainActivity : Activity() {
         try {
             scanner?.stopScan(scanCallback)
             append("Scan stopped. Devices found: ${seen.size}")
-            seen.forEach { (address, device) ->
-                val name = runCatching { device.name }.getOrNull() ?: "(unnamed)"
-                append("DEVICE: $name | $address")
-                append("To connect, use the Connect button in the next development iteration; no writes are available in this build.")
-            }
         } catch (security: SecurityException) {
             append("Cannot stop scan: ${security.message}")
+        }
+    }
+
+    private fun connectToAddress() {
+        if (!hasBlePermissions()) {
+            requestBlePermissions()
+            return
+        }
+        val address = addressInput.text.toString().trim()
+        if (address.isBlank()) {
+            append("Enter or scan your own vehicle's BLE address first.")
+            return
+        }
+        try {
+            gatt?.close()
+            val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            val device = adapter.getRemoteDevice(address)
+            append("Connecting to ${device.name ?: "(unnamed)"} at $address")
+            gatt = device.connectGatt(this, false, gattCallback)
+        } catch (error: Exception) {
+            append("Connection error: ${error.message}")
         }
     }
 
