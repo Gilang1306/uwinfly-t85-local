@@ -13,6 +13,8 @@ import android.bluetooth.le.ScanResult
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -31,6 +33,9 @@ class MainActivity : Activity() {
     private lateinit var addressInput: EditText
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isScanning = false
+    private val scanTimeout = Runnable { stopScan("12-second timeout") }
     private val seen = linkedMapOf<String, BluetoothDevice>()
 
     private val scanCallback = object : ScanCallback() {
@@ -47,7 +52,20 @@ class MainActivity : Activity() {
         }
 
         override fun onScanFailed(errorCode: Int) {
-            runOnUiThread { append("Scan failed: $errorCode") }
+            runOnUiThread {
+                isScanning = false
+                mainHandler.removeCallbacks(scanTimeout)
+                val reason = when (errorCode) {
+                    1 -> "ALREADY_STARTED (scan session already active)"
+                    2 -> "APPLICATION_REGISTRATION_FAILED"
+                    3 -> "INTERNAL_ERROR"
+                    4 -> "FEATURE_UNSUPPORTED"
+                    5 -> "OUT_OF_HARDWARE_RESOURCES"
+                    6 -> "SCANNING_TOO_FREQUENTLY"
+                    else -> "UNKNOWN_ERROR"
+                }
+                append("Scan failed: $errorCode — $reason")
+            }
         }
     }
 
@@ -166,6 +184,10 @@ class MainActivity : Activity() {
     }
 
     private fun startScan() {
+        if (isScanning) {
+            append("Scan is already running. Wait or press Stop scan.")
+            return
+        }
         if (!hasBlePermissions()) {
             requestBlePermissions()
             return
@@ -176,23 +198,44 @@ class MainActivity : Activity() {
             return
         }
         scanner = adapter.bluetoothLeScanner
+        val activeScanner = scanner
+        if (activeScanner == null) {
+            append("BLE scanner unavailable. Check that Bluetooth is enabled.")
+            return
+        }
         seen.clear()
         append("Scanning for BLE peripherals for 12 seconds...")
         try {
-            scanner?.startScan(scanCallback)
-            output.postDelayed({ stopScan() }, 12_000)
+            activeScanner.startScan(scanCallback)
+            isScanning = true
+            mainHandler.removeCallbacks(scanTimeout)
+            mainHandler.postDelayed(scanTimeout, 12_000)
         } catch (security: SecurityException) {
+            isScanning = false
+            mainHandler.removeCallbacks(scanTimeout)
             append("Bluetooth permission missing: ${security.message}")
+        } catch (error: Exception) {
+            isScanning = false
+            mainHandler.removeCallbacks(scanTimeout)
+            append("Could not start BLE scan: ${error.message}")
         }
     }
 
-    private fun stopScan() {
-        if (!hasBlePermissions()) return
+    private fun stopScan(reason: String = "manually") {
+        mainHandler.removeCallbacks(scanTimeout)
+        if (!isScanning) return
+        isScanning = false
+        if (!hasBlePermissions()) {
+            append("Scan ended, but permission is unavailable to stop the scanner cleanly.")
+            return
+        }
         try {
             scanner?.stopScan(scanCallback)
-            append("Scan stopped. Devices found: ${seen.size}")
+            append("Scan stopped ($reason). Devices found: ${seen.size}")
         } catch (security: SecurityException) {
             append("Cannot stop scan: ${security.message}")
+        } catch (error: Exception) {
+            append("Error stopping scan: ${error.message}")
         }
     }
 
@@ -222,7 +265,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        stopScan()
+        stopScan("activity closed")
+        mainHandler.removeCallbacksAndMessages(null)
         gatt?.close()
         gatt = null
         super.onDestroy()
